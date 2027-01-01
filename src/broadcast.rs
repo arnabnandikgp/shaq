@@ -852,6 +852,8 @@ unsafe impl Sync for SharedQueue {}
 pub struct Producer<T: Copy> {
     queue: SharedQueue,
     lane: ProducerLane,
+    // Private to this owner. A replacement producer always starts cold.
+    reserve_before: usize,
     index: usize,
     _marker: PhantomData<T>,
     _invariant: PhantomData<fn(T) -> T>,
@@ -907,6 +909,7 @@ impl<T: Copy> Producer<T> {
         Ok(Self {
             queue,
             lane,
+            reserve_before: 0,
             index,
             _marker: PhantomData,
             _invariant: PhantomData,
@@ -964,7 +967,9 @@ impl<T: Copy> Producer<T> {
     /// - The caller must initialize the reserved cell before publishing it.
     #[must_use]
     pub unsafe fn try_reserve_write(&mut self) -> Option<WriteGuard<'_, T>> {
-        let start = self.lane.try_reserve(NonZeroUsize::MIN)?;
+        let start = self
+            .lane
+            .try_reserve(NonZeroUsize::MIN, &mut self.reserve_before)?;
         Some(WriteGuard {
             producer: self,
             start,
@@ -983,7 +988,7 @@ impl<T: Copy> Producer<T> {
         &mut self,
         count: NonZeroUsize,
     ) -> Option<WriteBatch<'_, T>> {
-        let start = self.lane.try_reserve(count)?;
+        let start = self.lane.try_reserve(count, &mut self.reserve_before)?;
         Some(WriteBatch {
             producer: self,
             start,
