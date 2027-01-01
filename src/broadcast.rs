@@ -3495,4 +3495,72 @@ mod tests {
             2u64.to_ne_bytes()
         );
     }
+
+    #[test]
+    fn late_joiner_protects_cells_across_abandoned_batch_and_lane_reuse() {
+        for create in producer_creators() {
+            let mut p = create(BroadcastConfig {
+                capacity: 4,
+                producer_slots: 1,
+                consumer_slots: 2,
+            });
+            let q = p.broadcast_handle();
+            // Scan with no consumers. An abandoned reservation must not
+            // let the next write advance past a future joiner's first cell.
+            // SAFETY: the uninitialized reservation is never published.
+            let pending =
+                unsafe { p.try_reserve_write_batch(NonZeroUsize::new(3).unwrap()) }.unwrap();
+            let mut slow = q.consumer().unwrap();
+            drop(pending);
+            assert!(p.try_write_slice(&[0, 1, 2]));
+            let mut fast = q.consumer().unwrap();
+            let held = slow
+                .try_reserve_read_batch(NonZeroUsize::new(3).unwrap())
+                .unwrap();
+            assert!(!p.try_write_slice(&[3, 4]));
+            assert_eq!(fast.try_read(), None);
+            p.try_write(3).unwrap();
+            assert_eq!(fast.try_read(), Some(3));
+            assert_eq!(p.try_write(4), Err(4));
+            assert_eq!(held.as_slices().0, &[0, 1, 2]);
+            drop(held);
+            assert!(p.try_write_slice(&[4, 5, 6]));
+            drop(p);
+            let mut p = q.producer().unwrap();
+            assert_eq!(p.try_write(7), Err(7));
+            drop(slow);
+            p.try_write(7).unwrap();
+            assert_eq!(q.lane_metadata(0).unwrap().rejected_items(), 4);
+            for expected in 4..8 {
+                assert_eq!(fast.try_read(), Some(expected));
+            }
+            assert_eq!(fast.try_read(), None);
+        }
+    }
+
+    #[test]
+    fn new_subscriber_pins_cells_across_repeated_wraps() {
+        for create in producer_creators() {
+            let mut p = create(BroadcastConfig {
+                capacity: 4,
+                producer_slots: 1,
+                consumer_slots: 1,
+            });
+            let q = p.broadcast_handle();
+            for first in (0..500).step_by(5) {
+                p.try_write(first).unwrap();
+                let mut c = q.consumer().unwrap();
+                assert!(p.try_write_slice(&[first + 1, first + 2]));
+                p.try_write(first + 3).unwrap();
+                assert!(!p.try_write_slice(&[first + 4, first + 5]));
+                p.try_write(first + 4).unwrap();
+                assert_eq!(p.try_write(first + 5), Err(first + 5));
+                for expected in first + 1..first + 5 {
+                    assert_eq!(c.try_read(), Some(expected));
+                }
+                assert_eq!(c.try_read(), None);
+            }
+            assert_eq!(q.lane_metadata(0).unwrap().rejected_items(), 300);
+        }
+    }
 }
