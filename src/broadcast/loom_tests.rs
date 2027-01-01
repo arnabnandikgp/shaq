@@ -7,9 +7,9 @@ use loom::thread;
 
 const CAPACITY: usize = 1;
 
-fn broadcast() -> Broadcast<usize> {
+fn broadcast(capacity: usize) -> Broadcast<usize> {
     let config = BroadcastConfig {
-        capacity: CAPACITY,
+        capacity,
         producer_slots: 1,
         consumer_slots: 1,
     };
@@ -26,7 +26,7 @@ fn broadcast() -> Broadcast<usize> {
 #[test]
 fn joining_consumer_protects_unread_cell() {
     loom::model(|| {
-        let broadcast = broadcast();
+        let broadcast = broadcast(CAPACITY);
         let mut producer = broadcast.producer().unwrap();
         let writer = thread::spawn(move || {
             // The first write establishes a frontier while the consumer joins.
@@ -66,7 +66,7 @@ fn joining_consumer_protects_unread_cell() {
 #[test]
 fn replacement_producer_respects_joining_consumer() {
     loom::model(|| {
-        let broadcast = broadcast();
+        let broadcast = broadcast(CAPACITY);
         let mut producer = broadcast.producer().unwrap();
         let writer = thread::spawn(move || {
             assert!(producer.try_write(0).is_ok());
@@ -195,5 +195,49 @@ fn every_sleeping_consumer_is_woken() {
         for consumer in consumers {
             consumer.join().unwrap();
         }
+    });
+}
+
+// Capacity one never exercises reuse. Here two scalar writes may use
+// one scan. A third write must still protect the first unread sequence.
+#[test]
+fn joining_reader_pins_first_cell_across_cached_writes() {
+    loom::model(|| {
+        let q = broadcast(2);
+        let mut p = q.producer().unwrap();
+        let writer = thread::spawn(move || {
+            assert!(p.try_write(0usize).is_ok());
+            assert!(p.try_write(1usize).is_ok());
+            let _ = p.try_write(2usize);
+        });
+        let mut c = q.consumer().unwrap();
+        let next = c.core.next_for_lane(0);
+        let held = c.try_reserve_read();
+        writer.join().unwrap();
+        let lane = q.shared_queue.producer_lanes().next().unwrap();
+        assert!(lane.published() >= next && lane.published() - next <= 2);
+        drop(held);
+    });
+}
+
+// Fill half the ring before the race. Reusing the initial cached end
+// alone cannot overwrite anything. Refreshing at sequence 2, then reusing
+// the new end, could overwrite sequence 1 if the two-sample join failed.
+#[test]
+fn joining_reader_is_protected_at_the_next_refresh() {
+    loom::model(|| {
+        let q = broadcast(2);
+        let mut p = q.producer().unwrap();
+        p.try_write(0usize).unwrap();
+        let writer = thread::spawn(move || {
+            p.try_write(1).unwrap();
+            p.try_write(2).unwrap();
+            let _ = p.try_write(3);
+        });
+        let c = q.consumer().unwrap();
+        let next = c.core.next_for_lane(0);
+        writer.join().unwrap();
+        let end = q.shared_queue.producer_lanes().next().unwrap().published();
+        assert!(next >= 1 && next <= end && end - next <= 2);
     });
 }

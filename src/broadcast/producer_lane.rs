@@ -255,20 +255,33 @@ impl ProducerLane {
     /// the starting sequence number of the reservation.
     ///
     /// Write each reserved cell via [`Self::payload_ptr`], then [`Self::publish`].
-    pub(crate) fn try_reserve(&mut self, count: NonZeroUsize) -> Option<usize> {
+    ///
+    /// `reserve_before` belongs to the current owner of this lane. It must
+    /// start at zero on acquisition and never be shared across lanes.
+    pub(super) fn try_reserve(
+        &mut self,
+        count: NonZeroUsize,
+        reserve_before: &mut usize,
+    ) -> Option<usize> {
         if count.get() > self.capacity() {
             return None;
         }
         let start = self.published();
-        // The previous publication is ordered before these limit loads by the
-        // unconditional fence in the broadcast's futex wake path. Together with
-        // the consumer's double-sampled join, this prevents overwriting data a
-        // joining consumer may read. See src/broadcast/loom_tests.rs.
-        // Each slot already stores `next_to_read + capacity`, so the gate is a
-        // plain comparison: rejecting once the batch would reach a sequence a
-        // consumer still needs. Unowned slots sit at the top, so they never
-        // gate.
-        if start.wrapping_add(count.get()) > self.consumer_state.reserve_limit() {
+        let end = start.wrapping_add(count.get());
+        if end >= start && end <= *reserve_before {
+            return Some(start);
+        }
+
+        // Each slot holds next_to_read + capacity. Established readers only
+        // advance, so the minimum stays conservative for those readers.
+        let limit = self.consumer_state.reserve_limit();
+        // The post-publication fence in wake and the joining reader's
+        // double sample ensure we see its limit or it starts at or after
+        // `start`. Cap reuse at one ring from this scan, even if every slot
+        // was unclaimed. Cache hits must never extend this bound.
+        // See the capacity-two models in broadcast/loom_tests.rs.
+        *reserve_before = limit.min(start.saturating_add(self.capacity()));
+        if end > limit {
             self.header()
                 .rejected_items
                 .fetch_add(count.get() as u64, Ordering::Relaxed);
@@ -330,7 +343,7 @@ mod tests {
     /// Reserves, writes, and publishes one value; `false` on backpressure.
     fn publish_value(lane: &mut ProducerLane, value: Payload) -> bool {
         let one = NonZeroUsize::new(1).unwrap();
-        let Some(start) = lane.try_reserve(one) else {
+        let Some(start) = lane.try_reserve(one, &mut 0) else {
             return false;
         };
         // SAFETY: the cell is reserved and not yet published.
@@ -375,7 +388,7 @@ mod tests {
         }
 
         let _ = publish_value(&mut lane, 99);
-        let _ = lane.try_reserve(NonZeroUsize::new(2).unwrap());
+        let _ = lane.try_reserve(NonZeroUsize::new(2).unwrap(), &mut 0);
 
         assert_eq!(metadata(&lane).rejected_items(), 3);
     }
@@ -413,7 +426,7 @@ mod tests {
         let (_region, mut lane) = lane(8, 1);
         assert!(lane.try_acquire());
         let count = NonZeroUsize::new(3).unwrap();
-        let start = lane.try_reserve(count).expect("reserve");
+        let start = lane.try_reserve(count, &mut 0).expect("reserve");
         for offset in 0..count.get() {
             // SAFETY: each cell in the batch is reserved and unpublished.
             unsafe {
@@ -435,7 +448,9 @@ mod tests {
     fn reserve_rejects_count_above_capacity() {
         let (_region, mut lane) = lane(4, 1);
         assert!(lane.try_acquire());
-        assert!(lane.try_reserve(NonZeroUsize::new(5).unwrap()).is_none());
+        assert!(lane
+            .try_reserve(NonZeroUsize::new(5).unwrap(), &mut 0)
+            .is_none());
         // A caller error is not backpressure, so it is not counted as
         // rejected items.
         assert_eq!(metadata(&lane).rejected_items(), 0);
